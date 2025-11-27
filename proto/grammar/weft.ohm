@@ -1,0 +1,99 @@
+WEFT {
+
+  Program = Statement*
+
+  Statement = BundleDecl | SpindleDef
+
+  BundleDecl = ident "[" identList "]" "=" Expr
+
+  identList = ident ("," ident)*
+
+  Expr
+    = ChainExpr
+
+  ChainExpr
+    = ComparisonExpr ("->" PatternBlock)+  -- chain
+    | ComparisonExpr                        -- base
+
+  ComparisonExpr
+    = AddExpr (compareOp AddExpr)*
+
+  compareOp = ">=" | "<=" | "==" | "!=" | ">" | "<"
+
+  AddExpr
+    = MultExpr (addOp MultExpr)*
+
+  addOp = "+" | "-"
+
+  MultExpr
+    = ExpoExpr (multOp ExpoExpr)*
+
+  multOp = "*" | "/" | "%"
+
+  ExpoExpr
+    = UnaryExpr ("^" UnaryExpr)*
+
+  UnaryExpr
+    = "-" UnaryExpr  -- negate
+    | PrimaryExpr    -- base
+
+  PrimaryExpr
+    = "(" Expr ")"           -- paren
+    | BundleLit              -- bundleLit
+    | SpindleCall            -- call
+    | RemapExpr              -- remap
+    | StrandAccess           -- strandAccess
+    | Number                 -- number
+    | ident                  -- ident
+
+  StrandAccess
+    = ident "@" ident        -- name
+    | ident "@" number       -- index
+    | ident "@" "(" Expr ")" -- expr
+    | "@" number             -- bareIndex
+
+  RemapExpr
+    = StrandAccess "~" "(" RemapArgList ")"
+
+  RemapArgList
+    = RemapArg ("," RemapArg)*
+
+  RemapArg
+    = ident ":" Expr
+
+  BundleLit
+    = "[" ExprList "]"
+
+  ExprList
+    = Expr ("," Expr)*
+
+  SpindleCall
+    = ident "(" ExprList? ")"
+
+  PatternBlock
+    = "{" PatternOutputList "}"
+
+  PatternOutputList
+    = PatternOutput ("," PatternOutput)*
+
+  PatternOutput
+    = "@@"           -- iterator
+    | Expr           -- expr
+
+  SpindleDef
+    = "spindle" ident "(" identList? ")" "{" Body "}"
+
+  Body
+    = BodyStmt*
+
+  BodyStmt
+    = BundleDecl                     -- bundleDecl
+    | "return" "@" number "=" Expr   -- returnAssign
+
+  Number = digit+ ("." digit+)?
+
+  ident = letter (alnum | "_")*
+
+  space += comment
+  comment = "//" (~"\n" any)* "\n"?
+}

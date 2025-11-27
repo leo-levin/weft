@@ -7,6 +7,7 @@ import {
   StrandAccessExpr, StrandRemapExpr, VarExpr,
   TupleExpr, IndexExpr
 } from '../lang/ast-node.js';
+import { compile as compileCPU } from './cpu-evaluator.js';
 
 export class WebGLBackend extends BaseBackend {
   constructor(env, name, context) {
@@ -25,6 +26,12 @@ export class WebGLBackend extends BaseBackend {
     // For shader generation
     this.displayStatement = null;
     this.currentAST = null;
+    this.generatingCacheShader = false; // Flag for cache shader generation context
+
+    // Cache storage for feedback loops
+    this.caches = new Map(); // instanceName -> cache info
+    this.cacheFramebuffers = new Map(); // instanceName -> framebuffer
+    this.cachePrograms = new Map(); // instanceName -> WebGL program for cache writes
   }
 
   // ===== BaseBackend Methods =====
@@ -55,7 +62,8 @@ export class WebGLBackend extends BaseBackend {
         throw new Error('Shader compilation failed');
       }
 
-      this.log('Compilation successful');
+      // Compile cache write shaders
+      this.compileCacheShaders();
 
       return true;
 
@@ -79,8 +87,135 @@ export class WebGLBackend extends BaseBackend {
     }
 
     this.updateVideoTextures();
+
+    // Cache write pass: check triggers and write to cache layers if needed
+    this.processCacheWrites();
+
     this.updateUniforms();
     this.drawFrame();
+  }
+
+  processCacheWrites() {
+    if (this.caches.size === 0) return;
+
+    const gl = this.gl;
+
+    // For each cache, evaluate trigger and conditionally write
+    for (const [instName, cacheInfo] of this.caches) {
+      // Evaluate trigger expression
+      const triggerValue = this.evaluateTriggerExpression(cacheInfo.triggerExpr);
+
+      // Only write to cache if trigger is truthy (>0.5)
+      if (triggerValue > 0.5) {
+        this.writeCacheLayer(instName, cacheInfo);
+      }
+    }
+  }
+
+  evaluateTriggerExpression(triggerExpr) {
+    // Simple CPU evaluation of trigger expression using environment values
+    // This works for simple expressions like sin(me@time), constants, etc.
+    try {
+      // Create a minimal context for evaluation
+      const me = {
+        x: 0.5,
+        y: 0.5,
+        time: (this.env.frame % this.env.loop) / this.env.targetFps,
+        frame: this.env.frame % this.env.loop,
+        abstime: (Date.now() - this.env.startTime) / 1000,
+        absframe: this.env.frame,
+        width: this.env.resW,
+        height: this.env.resH,
+        fps: this.env.targetFps,
+        loop: this.env.loop,
+        bpm: this.env.bpm
+      };
+
+      // Compile and evaluate trigger expression
+      const fn = compileCPU(triggerExpr, this.env);
+      const value = fn(me, this.env);
+      return value;
+    } catch (error) {
+      this.warn('Failed to evaluate cache trigger:', error);
+      return 0;
+    }
+  }
+
+  writeCacheLayer(instName, cacheInfo) {
+    const gl = this.gl;
+
+    // Get the cache-specific program
+    const cacheProgram = this.cachePrograms.get(instName);
+    if (!cacheProgram) {
+      this.warn(`No cache program for ${instName}, skipping cache write`);
+      return;
+    }
+
+    // Bind framebuffer to write to specific cache layer
+    const currentLayer = cacheInfo.writeptr % cacheInfo.size;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, cacheInfo.framebuffer);
+
+    // Attach the specific layer of the texture array to the framebuffer
+    gl.framebufferTextureLayer(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0,
+      cacheInfo.texture,
+      0,  // mip level
+      currentLayer
+    );
+
+    // Check framebuffer completeness
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      this.error(`Framebuffer incomplete for cache write: ${status}`);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return;
+    }
+
+    // Set viewport to cache size
+    gl.viewport(0, 0, cacheInfo.width, cacheInfo.height);
+
+    // Switch to cache program
+    gl.useProgram(cacheProgram);
+
+    // Set up vertex attributes for cache program
+    const positionLoc = gl.getAttribLocation(cacheProgram, 'a_position');
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
+    gl.enableVertexAttribArray(positionLoc);
+    gl.vertexAttribPointer(positionLoc, 2, gl.FLOAT, false, 0, 0);
+
+    // Update uniforms for cache program
+    const cacheUniforms = {
+      resolution: gl.getUniformLocation(cacheProgram, 'u_resolution'),
+      time: gl.getUniformLocation(cacheProgram, 'u_time'),
+      frame: gl.getUniformLocation(cacheProgram, 'u_frame'),
+      mouse: gl.getUniformLocation(cacheProgram, 'u_mouse')
+    };
+
+    gl.uniform2f(cacheUniforms.resolution, this.env.resW, this.env.resH);
+    gl.uniform1f(cacheUniforms.time, (this.env.frame % this.env.loop) / this.env.targetFps);
+    gl.uniform1f(cacheUniforms.frame, this.env.frame % this.env.loop);
+    gl.uniform2f(cacheUniforms.mouse, this.env.mouse.x, this.env.mouse.y);
+
+    // Render source expression to cache layer
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    // Restore main program
+    gl.useProgram(this.program);
+
+    // Re-setup attributes for main program
+    const mainPositionLoc = gl.getAttribLocation(this.program, 'a_position');
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
+    gl.enableVertexAttribArray(mainPositionLoc);
+    gl.vertexAttribPointer(mainPositionLoc, 2, gl.FLOAT, false, 0, 0);
+
+    // Restore default framebuffer (render to screen)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+
+    // Advance write pointer
+    cacheInfo.writeptr = (cacheInfo.writeptr + 1) % cacheInfo.size;
+    cacheInfo.filled = Math.min(cacheInfo.filled + 1, cacheInfo.size);
   }
 
   cleanup() {
@@ -103,6 +238,25 @@ export class WebGLBackend extends BaseBackend {
       }
     }
     this.textures.clear();
+
+    // Cleanup cache resources
+    for (const [, cacheProgram] of this.cachePrograms) {
+      if (cacheProgram) {
+        this.gl.deleteProgram(cacheProgram);
+      }
+    }
+    this.cachePrograms.clear();
+
+    for (const [, cacheInfo] of this.caches) {
+      if (cacheInfo.texture) {
+        this.gl.deleteTexture(cacheInfo.texture);
+      }
+      if (cacheInfo.framebuffer) {
+        this.gl.deleteFramebuffer(cacheInfo.framebuffer);
+      }
+    }
+    this.caches.clear();
+
     this.log('WebGL renderer cleanup complete');
   }
 
@@ -114,12 +268,19 @@ export class WebGLBackend extends BaseBackend {
 
 
   initWebGL() {
-    // Try to get WebGL context
-    this.gl = this.canvas.getContext('webgl2', { preserveDrawingBuffer: true }) ||
-              this.canvas.getContext('webgl', { preserveDrawingBuffer: true });
+    // Try to get WebGL2 context first (required for caches)
+    this.gl = this.canvas.getContext('webgl2', { preserveDrawingBuffer: true });
+
     if (!this.gl) {
-      this.error('WebGL not supported');
-      return false;
+      // Fall back to WebGL1
+      this.gl = this.canvas.getContext('webgl', { preserveDrawingBuffer: true });
+      if (!this.gl) {
+        this.error('WebGL not supported');
+        return false;
+      }
+      this.isWebGL2 = false;
+    } else {
+      this.isWebGL2 = true;
     }
 
     // Check WebGL limits
@@ -132,7 +293,6 @@ export class WebGLBackend extends BaseBackend {
       this.availableTextureUnits.push(i);
     }
 
-    this.log('WebGL context initialized successfully');
     return true;
   }
 
@@ -153,9 +313,15 @@ export class WebGLBackend extends BaseBackend {
   }
 
   compileShaders() {
-    const vertexShader = `
-      attribute vec2 a_position;
-      varying vec2 v_texCoord;
+    // Use WebGL2 syntax if we have caches (which require WebGL2)
+    const useWebGL2 = this.isWebGL2 && this.caches.size > 0;
+    const versionDirective = useWebGL2 ? '#version 300 es' : '';
+    const attributeKeyword = useWebGL2 ? 'in' : 'attribute';
+    const varyingKeyword = useWebGL2 ? 'out' : 'varying';
+
+    const vertexShader = `${versionDirective}
+      ${attributeKeyword} vec2 a_position;
+      ${varyingKeyword} vec2 v_texCoord;
 
       void main() {
         gl_Position = vec4(a_position, 0.0, 1.0);
@@ -169,6 +335,7 @@ export class WebGLBackend extends BaseBackend {
       fragmentShader = this.generateFragmentShader();
     } catch (error) {
       this.error('Fragment shader generation failed:', error);
+      console.error('[WebGL] Fragment shader generation error:', error);
       return false;
     }
 
@@ -187,6 +354,177 @@ export class WebGLBackend extends BaseBackend {
 
     this.setupProgram();
     return true;
+  }
+
+  compileCacheShaders() {
+    if (this.caches.size === 0) {
+      return;
+    }
+
+    // Generate separate shader programs for each cache write (WebGL2 syntax)
+    const vertexShader = `#version 300 es
+      in vec2 a_position;
+      out vec2 v_texCoord;
+
+      void main() {
+        gl_Position = vec4(a_position, 0.0, 1.0);
+        v_texCoord = (a_position + 1.0) * 0.5;
+        v_texCoord.y = 1.0 - v_texCoord.y;
+      }
+    `;
+
+    for (const [instName, cacheInfo] of this.caches) {
+      try {
+        const fragmentShader = this.generateCacheFragmentShader(instName, cacheInfo);
+        const program = this.createProgram(vertexShader, fragmentShader);
+
+        if (program) {
+          this.cachePrograms.set(instName, program);
+        } else {
+          this.error(`Failed to compile cache write shader for ${instName}`);
+        }
+      } catch (error) {
+        this.error(`Cache shader generation failed for ${instName}:`, error);
+        console.error('[WebGL] Cache shader error for', instName, ':', error);
+      }
+    }
+  }
+
+  generateCacheFragmentShader(instName, cacheInfo) {
+    // Set flag to indicate we're generating a cache shader (always WebGL2)
+    this.generatingCacheShader = true;
+
+    try {
+      // Generate a shader that includes dependencies and outputs the source expressions
+      const instanceOutputs = {};
+      const glslCode = [];
+      const globalScope = {};
+
+      // Get render graph to determine dependencies
+      const graph = this.coordinator?.graph;
+      const sourceExprs = cacheInfo.sourceExprs || [cacheInfo.sourceExpr]; // Support both old and new format
+
+      if (!this.currentAST) {
+        this.error('No AST available for cache shader generation');
+        throw new Error('No AST available');
+      }
+
+      // Find all dependencies of all source expressions
+      const deps = new Set();
+      for (const sourceExpr of sourceExprs) {
+        this.findExprDependencies(sourceExpr, deps);
+      }
+
+      // Process dependency statements in order
+      if (graph && graph.execOrder && this.currentAST.statements) {
+        for (const depName of graph.execOrder) {
+          if (deps.has(depName)) {
+            // Find statements that define this instance
+            // Handle both InstanceBinding (name property) and CallInstance (inst property)
+            const stmts = this.currentAST.statements.filter(s =>
+              (s.type === 'InstanceBinding' && s.name === depName) ||
+              (s.type === 'CallInstance' && s.inst === depName)
+            );
+            for (const stmt of stmts) {
+              // Skip the cache statement itself
+              if (stmt.expr?.type === 'Call' && stmt.expr.name === 'cache') {
+                continue;
+              }
+              if (stmt.type === 'CallInstance' && stmt.callee === 'cache') {
+                continue;
+              }
+              this.processStatement(stmt, glslCode, instanceOutputs, globalScope);
+            }
+          }
+        }
+      }
+
+      // Compile all source expressions
+      const sourceCodes = sourceExprs.map(expr =>
+        this.compileToGLSL(expr, this.env, instanceOutputs, globalScope)
+      );
+
+      // Build output vec4 - pad with 0.0 if fewer than 4 channels
+      const channels = ['r', 'g', 'b', 'a'];
+      const outputComponents = channels.map((_, i) =>
+        sourceCodes[i] || '0.0'
+      );
+
+      // Generate texture uniform declarations (needed for dependencies like load())
+      const textureUniforms = [];
+      for (const [, textureInfo] of this.textures) {
+        textureUniforms.push(`uniform sampler2D ${textureInfo.uniformName};`);
+      }
+
+      return `#version 300 es
+      precision highp float;
+
+      uniform vec2 u_resolution;
+      uniform float u_time;
+      uniform float u_frame;
+      uniform float u_abstime;
+      uniform float u_absframe;
+      uniform vec2 u_mouse;
+
+      ${textureUniforms.join('\n      ')}
+
+      in vec2 v_texCoord;
+      out vec4 fragColor;
+
+      void main() {
+        vec2 uv = v_texCoord;
+
+        // Dependency computations
+${glslCode.join('\n')}
+
+        // Source values written to RGBA channels
+        fragColor = vec4(${outputComponents.join(', ')});
+      }
+    `;
+    } finally {
+      // Always reset the flag
+      this.generatingCacheShader = false;
+    }
+  }
+
+  findExprDependencies(expr, deps) {
+    if (!expr) return;
+
+    if (expr.type === 'StrandAccess') {
+      const baseName = expr.base?.name || expr.base;
+      if (baseName !== 'me' && baseName !== 'mouse') {
+        deps.add(baseName);
+      }
+    } else if (expr.type === 'Bin') {
+      this.findExprDependencies(expr.left, deps);
+      this.findExprDependencies(expr.right, deps);
+    } else if (expr.type === 'Unary') {
+      this.findExprDependencies(expr.expr, deps);
+    } else if (expr.type === 'Call') {
+      for (const arg of expr.args || []) {
+        this.findExprDependencies(arg, deps);
+      }
+    } else if (expr.type === 'If') {
+      this.findExprDependencies(expr.condition, deps);
+      this.findExprDependencies(expr.thenExpr, deps);
+      this.findExprDependencies(expr.elseExpr, deps);
+    } else if (expr.type === 'StrandRemap') {
+      const baseName = expr.base?.name || expr.base;
+      if (baseName !== 'me' && baseName !== 'mouse') {
+        deps.add(baseName);
+      }
+      for (const mapping of expr.mappings || []) {
+        this.findExprDependencies(mapping.source, deps);
+        this.findExprDependencies(mapping.target, deps);
+      }
+    } else if (expr.type === 'Tuple') {
+      for (const item of expr.items || []) {
+        this.findExprDependencies(item, deps);
+      }
+    } else if (expr.type === 'Index') {
+      this.findExprDependencies(expr.base, deps);
+      this.findExprDependencies(expr.index, deps);
+    }
   }
 
   setupProgram() {
@@ -234,6 +572,20 @@ export class WebGLBackend extends BaseBackend {
       for (const [paramName] of this.env.parameters) {
         const uniformName = `u_param_${paramName}`;
         this.uniforms[uniformName] = gl.getUniformLocation(this.program, uniformName);
+      }
+    }
+
+    // Cache uniform locations for caches
+    for (const [instName, cacheInfo] of this.caches) {
+      const texUniformName = cacheInfo.uniformName;
+      const ptrUniformName = `u_cache_${instName}_writeptr`;
+
+      this.uniforms[texUniformName] = gl.getUniformLocation(this.program, texUniformName);
+      this.uniforms[ptrUniformName] = gl.getUniformLocation(this.program, ptrUniformName);
+
+      // Bind cache texture to its texture unit
+      if (this.uniforms[texUniformName]) {
+        gl.uniform1i(this.uniforms[texUniformName], cacheInfo.unit);
       }
     }
   }
@@ -289,6 +641,14 @@ export class WebGLBackend extends BaseBackend {
         }
       }
     }
+
+    // Set cache write pointer uniforms
+    for (const [instName, cacheInfo] of this.caches) {
+      const ptrUniformName = `u_cache_${instName}_writeptr`;
+      if (this.uniforms[ptrUniformName]) {
+        gl.uniform1i(this.uniforms[ptrUniformName], cacheInfo.writeptr);
+      }
+    }
   }
 
   drawFrame() {
@@ -303,6 +663,15 @@ export class WebGLBackend extends BaseBackend {
 
   // ===== Shader Generation =====
 
+  getTextureFunctionName() {
+    // Cache shaders are always WebGL2, so always use 'texture'
+    if (this.generatingCacheShader) {
+      return 'texture';
+    }
+    // Use 'texture' for WebGL2, 'texture2D' for WebGL1
+    return (this.isWebGL2 && this.caches.size > 0) ? 'texture' : 'texture2D';
+  }
+
   generateFragmentShader() {
 
     if (!this.displayStatement || !this.currentAST) {
@@ -311,7 +680,6 @@ export class WebGLBackend extends BaseBackend {
     }
 
     const program = this.currentAST;
-    this.log(`Generating shader for display statement with ${program.statements.length} total statements`);
 
     const instanceOutputs = {};
     const glslCode = [];
@@ -321,11 +689,8 @@ export class WebGLBackend extends BaseBackend {
     try {
       for (const [spindleName, spindleDef] of this.env.spindles) {
         if (this.canCompileSpindleToGLSL(spindleDef)) {
-          this.log(`Generating GLSL function for spindle: ${spindleName}`);
           const glslFunction = this.generateSpindleGLSL(spindleDef);
           spindleFunctions.push(glslFunction);
-        } else {
-          this.log(`Spindle '${spindleName}' cannot be compiled to GLSL`);
         }
       }
     } catch (error) {
@@ -388,7 +753,6 @@ export class WebGLBackend extends BaseBackend {
         const rgbExpr = this.compileToGLSL(namedArgs.get('rgb'), this.env, instanceOutputs, globalScope);
         rCode = gCode = bCode = rgbExpr;
       }
-      this.log('Using render statement with named arguments');
     } else if (this.displayStatement.args && this.displayStatement.args.length === 1) {
       const arg = this.displayStatement.args[0];
       if (arg.type === 'Var') {
@@ -425,7 +789,21 @@ export class WebGLBackend extends BaseBackend {
       }
     }
 
-    return `
+    // Generate cache uniform declarations
+    const cacheUniforms = [];
+    for (const [instName, cacheInfo] of this.caches) {
+      cacheUniforms.push(`uniform highp sampler2DArray ${cacheInfo.uniformName};`);
+      cacheUniforms.push(`uniform int u_cache_${instName}_writeptr;`);
+    }
+
+    // Use WebGL2 syntax if we have caches (which require WebGL2)
+    const useWebGL2 = this.isWebGL2 && this.caches.size > 0;
+    const versionDirective = useWebGL2 ? '#version 300 es' : '';
+    const varyingKeyword = useWebGL2 ? 'in' : 'varying';
+    const outColorDeclaration = useWebGL2 ? 'out vec4 fragColor;' : '';
+    const fragColorVar = useWebGL2 ? 'fragColor' : 'gl_FragColor';
+
+    return `${versionDirective}
       precision highp float;
 
       uniform vec2 u_resolution;
@@ -443,8 +821,10 @@ export class WebGLBackend extends BaseBackend {
       uniform vec2 u_mouse;
       ${textureUniforms.join('\n      ')}
       ${parameterUniforms.join('\n      ')}
+      ${cacheUniforms.join('\n      ')}
 
-      varying vec2 v_texCoord;
+      ${varyingKeyword} vec2 v_texCoord;
+      ${outColorDeclaration}
 
       // Fast noise function for GPU
       float hash(vec3 p) {
@@ -492,7 +872,7 @@ ${glslCode.join('\n')}
         float g = ${gCode};
         float b = ${bCode};
 
-        gl_FragColor = vec4(
+        ${fragColorVar} = vec4(
           clamp(r, 0.0, 1.0),
           clamp(g, 0.0, 1.0),
           clamp(b, 0.0, 1.0),
@@ -505,7 +885,6 @@ ${glslCode.join('\n')}
   processStatement(stmt, glslCode, instanceOutputs, globalScope) {
     // Skip environment parameter updates
     if (stmt.type === 'Direct' && stmt.name === 'me') {
-      this.log('Skipping me parameter update in shader');
       return;
     }
 
@@ -526,7 +905,7 @@ ${glslCode.join('\n')}
           const varName = `${stmt.name}_${outputName}`;
           const component = components[Math.min(i, 3)];
 
-          glslCode.push(`        float ${varName} = texture2D(${textureInfo.uniformName}, v_texCoord)${component};`);
+          glslCode.push(`        float ${varName} = ${this.getTextureFunctionName()}(${textureInfo.uniformName}, v_texCoord)${component};`);
           instanceOutputs[`${stmt.name}@${outputName}`] = varName;
           globalScope[varName] = varName;
         }
@@ -558,9 +937,57 @@ ${glslCode.join('\n')}
         const varName = `${stmt.name}_${outputName}`;
         const component = components[Math.min(i, 3)];
 
-        glslCode.push(`        float ${varName} = texture2D(${textureInfo.uniformName}, vec2(${texCoordX}, ${texCoordY}))${component};`);
+        glslCode.push(`        float ${varName} = ${this.getTextureFunctionName()}(${textureInfo.uniformName}, vec2(${texCoordX}, ${texCoordY}))${component};`);
         instanceOutputs[`${stmt.name}@${outputName}`] = varName;
         globalScope[varName] = varName;
+      }
+      return;
+    }
+
+    // Handle InstanceBinding with cache() - create temporal feedback loop
+    if (stmt.type === 'InstanceBinding' && stmt.expr && stmt.expr.type === 'Call' && stmt.expr.name === 'cache') {
+      // cache(source_strand, trigger, cache_size)
+      if (stmt.expr.args && stmt.expr.args.length >= 3) {
+        const sourceExpr = stmt.expr.args[0];
+        const triggerExpr = stmt.expr.args[1];
+        const sizeExpr = stmt.expr.args[2];
+
+        // Extract cache size (must be a number)
+        let cacheSize = 10; // default
+        if (sizeExpr.type === 'Num') {
+          cacheSize = Math.floor(sizeExpr.v);
+        }
+
+        const cacheInfo = this.initCacheStorage(stmt.name, cacheSize, sourceExpr, triggerExpr);
+        if (!cacheInfo) {
+          this.warn(`Failed to initialize cache, skipping: ${stmt.name}`);
+          return;
+        }
+
+        // Create output strands: @r (spatial data) and @k (temporal index)
+        // For now, in the shader we'll access the cache texture directly
+        // The actual cache writing happens in a separate pass (handled in render())
+
+        // Register cache texture outputs
+        // @r outputs will sample from the cache texture
+        // @k is a special strand that evaluates to temporal offset (default 0)
+
+        for (const outputName of stmt.outputs) {
+          const varName = `${stmt.name}_${outputName}`;
+
+          if (outputName === 'k') {
+            // @k strand - temporal index (defaults to 0)
+            glslCode.push(`        float ${varName} = 0.0;`);
+          } else {
+            // @r or other spatial output - sample from cache
+            // Note: actual sampling will be handled in compileToGLSL for StrandAccessExpr
+            // For now, just register as placeholder
+            glslCode.push(`        float ${varName} = 0.0; // cache placeholder`);
+          }
+
+          instanceOutputs[`${stmt.name}@${outputName}`] = varName;
+          globalScope[varName] = varName;
+        }
       }
       return;
     }
@@ -670,7 +1097,7 @@ ${glslCode.join('\n')}
             component = ['.r', '.g', '.b', '.a'][Math.min(outputIndex, 3)];
           }
 
-          glslCode.push(`        float ${varName} = texture2D(${textureInfo.uniformName}, v_texCoord)${component};`);
+          glslCode.push(`        float ${varName} = ${this.getTextureFunctionName()}(${textureInfo.uniformName}, v_texCoord)${component};`);
           instanceOutputs[`${stmt.inst}@${outName}`] = varName;
         }
       }
@@ -706,8 +1133,73 @@ ${glslCode.join('\n')}
           component = ['.r', '.g', '.b', '.a'][Math.min(outputIndex, 3)];
         }
 
-        glslCode.push(`        float ${varName} = texture2D(${textureInfo.uniformName}, vec2(${texCoordX}, ${texCoordY}))${component};`);
+        glslCode.push(`        float ${varName} = ${this.getTextureFunctionName()}(${textureInfo.uniformName}, vec2(${texCoordX}, ${texCoordY}))${component};`);
         instanceOutputs[`${stmt.inst}@${outName}`] = varName;
+      }
+    }
+    else if (stmt.type === 'CallInstance' && stmt.callee === 'cache') {
+      // Handle multi-call cache: cache<3>(img, signal, 20)::cached<r,g,b>
+      // or cache<3>(<img@r,img@g,img@b>, signal, 20)::cached<r,g,b>
+      if (stmt.args && stmt.args.length >= 3) {
+        const sourceArg = stmt.args[0];
+        const triggerExpr = stmt.args[1];
+        const sizeExpr = stmt.args[2];
+
+        // Extract cache size
+        let cacheSize = 10; // default
+        if (sizeExpr.type === 'Num') {
+          cacheSize = Math.floor(sizeExpr.v);
+        }
+
+        // Build source expressions for each output strand
+        let sourceExprs = [];
+
+        // Check if sourceArg is a Tuple (explicit strand list like <img@r,img@g,img@b>)
+        if (sourceArg.type === 'Tuple' && sourceArg.items) {
+          // Use the tuple items directly as source expressions
+          sourceExprs = sourceArg.items;
+        } else {
+          // sourceArg is a Var like "img" - construct strand accesses from output names
+          const sourceBaseName = sourceArg.name || sourceArg;
+          for (const output of stmt.outs) {
+            const outName = typeof output === 'string' ? output : (output.name || output.alias);
+            sourceExprs.push({
+              type: 'StrandAccess',
+              base: { type: 'Var', name: sourceBaseName },
+              out: outName
+            });
+          }
+        }
+
+        const cacheInfo = this.initCacheStorage(stmt.inst, cacheSize, sourceExprs, triggerExpr);
+        if (!cacheInfo) {
+          this.warn(`Failed to initialize cache, skipping: ${stmt.inst}`);
+          return;
+        }
+
+        // Register output strands: @r, @g, @b (spatial) and @k (temporal)
+        for (const output of stmt.outs) {
+          const outName = typeof output === 'string' ? output : (output.name || output.alias);
+          const varName = `${stmt.inst}_${outName}`;
+
+          if (outName === 'k') {
+            glslCode.push(`        float ${varName} = 0.0;`);
+          } else {
+            // Placeholder - actual sampling handled in compileToGLSL
+            glslCode.push(`        float ${varName} = 0.0; // cache placeholder`);
+          }
+
+          instanceOutputs[`${stmt.inst}@${outName}`] = varName;
+          globalScope[varName] = varName;
+        }
+
+        // Also add @k if not explicitly in outputs
+        if (!stmt.outs.some(o => (typeof o === 'string' ? o : o.name) === 'k')) {
+          const kVarName = `${stmt.inst}_k`;
+          glslCode.push(`        float ${kVarName} = 0.0;`);
+          instanceOutputs[`${stmt.inst}@k`] = kVarName;
+          globalScope[kVarName] = kVarName;
+        }
       }
     }
     else if (stmt.type === 'CallInstance' && stmt.callee !== 'load' && stmt.callee !== 'camera') {
@@ -817,6 +1309,29 @@ ${glslCode.join('\n')}
             _, (n) => '0.0'
           );
         }
+
+        // Check if this is a cache instance
+        if (this.caches.has(baseName)) {
+          const cacheInfo = this.caches.get(baseName);
+
+          if (out === 'k') {
+            // @k strand - temporal index (defaults to 0 = most recent)
+            return '0.0';
+          } else {
+            // @r, @g, @b, @a or other spatial strand - sample from cache texture
+            // Map strand name to component
+            let component = '.r';
+            if (out === 'r' || out === 'red') component = '.r';
+            else if (out === 'g' || out === 'green') component = '.g';
+            else if (out === 'b' || out === 'blue') component = '.b';
+            else if (out === 'a' || out === 'alpha') component = '.a';
+
+            // Layer index: (writeptr - 1 + 0 + size*100) % size = most recent
+            const layerCalc = `mod(float(u_cache_${baseName}_writeptr - 1 + ${cacheInfo.size} * 100), float(${cacheInfo.size}))`;
+            return `texture(${cacheInfo.uniformName}, vec3(v_texCoord, ${layerCalc}))${component}`;
+          }
+        }
+
         if (env.instances && env.instances.has(baseName)) {
           const instance = env.instances.get(baseName);
           if (instance.kind === 'instance' && instance.outs && instance.outs[out]) {
@@ -1315,7 +1830,7 @@ ${glslCode.join('\n')}
         else if (strandName === 'b' || strandName === 'blue') component = '.b';
         else if (strandName === 'a' || strandName === 'alpha') component = '.a';
 
-        glslCode.push(`        float ${varName} = texture2D(${textureInfo.uniformName}, vec2(${remappedX}, ${remappedY}))${component};`);
+        glslCode.push(`        float ${varName} = ${this.getTextureFunctionName()}(${textureInfo.uniformName}, vec2(${remappedX}, ${remappedY}))${component};`);
       } else {
         const sourceVar = instanceOutputs[baseKey];
         if (sourceVar) {
@@ -1344,7 +1859,52 @@ ${glslCode.join('\n')}
     //   - me@y gets mapped to me@x position → x-coordinate uses me@y value
     //   - test@t gets mapped to me@y position → y-coordinate uses test@t value
 
-    // Compile each mapping
+    // Special handling for cache remapping: spatial and/or temporal
+    if (this.caches.has(baseName) && strandName !== 'k') {
+      const cacheInfo = this.caches.get(baseName);
+      let kOffset = '0.0';
+      let remappedX = 'v_texCoord.x';
+      let remappedY = 'v_texCoord.y';
+
+      // Check mappings for both temporal (cached@k) and spatial (me@x, me@y) remapping
+      for (const mapping of node.mappings) {
+        const sourceCode = this.compileToGLSL(mapping.source, env, instanceOutputs, localScope);
+        const targetCode = this.compileToGLSL(mapping.target, env, instanceOutputs, localScope);
+
+        // Temporal remapping: if source is cached@k, use target as k_offset
+        if (sourceCode === '0.0' && mapping.source.type === 'StrandAccess' &&
+            mapping.source.base.name === baseName && mapping.source.out === 'k') {
+          kOffset = targetCode;
+        }
+        // Spatial remapping: if source is me@x, replace x-coordinate with target
+        else if (sourceCode === 'v_texCoord.x') {
+          remappedX = targetCode;
+        }
+        // Spatial remapping: if source is me@y, replace y-coordinate with target
+        else if (sourceCode === 'v_texCoord.y') {
+          remappedY = targetCode;
+        }
+      }
+
+      // Normalize spatial coordinates for texture sampling
+      const normalizedX = this.normalizeTextureCoordinate(remappedX);
+      const normalizedY = this.normalizeTextureCoordinate(remappedY);
+
+      // Layer calculation with temporal offset
+      // writeptr-1 gives most recent, writeptr-1+k_offset shifts in time
+      const layerCalc = `mod(float(u_cache_${baseName}_writeptr - 1) + (${kOffset}) + float(${cacheInfo.size} * 100), float(${cacheInfo.size}))`;
+
+      // Map strand name to component
+      let component = '.r';
+      if (strandName === 'r' || strandName === 'red') component = '.r';
+      else if (strandName === 'g' || strandName === 'green') component = '.g';
+      else if (strandName === 'b' || strandName === 'blue') component = '.b';
+      else if (strandName === 'a' || strandName === 'alpha') component = '.a';
+
+      return `texture(${cacheInfo.uniformName}, vec3(${normalizedX}, ${normalizedY}, ${layerCalc}))${component}`;
+    }
+
+    // Regular spatial remapping for non-cache instances
     let remappedX = 'v_texCoord.x';
     let remappedY = 'v_texCoord.y';
 
@@ -1373,7 +1933,7 @@ ${glslCode.join('\n')}
 
       const normalizedX = this.normalizeTextureCoordinate(remappedX);
       const normalizedY = this.normalizeTextureCoordinate(remappedY);
-      return `texture2D(${textureInfo.uniformName}, vec2(${normalizedX}, ${normalizedY}))${component}`;
+      return `${this.getTextureFunctionName()}(${textureInfo.uniformName}, vec2(${normalizedX}, ${normalizedY}))${component}`;
     }
 
     // Check for computed source
@@ -1640,6 +2200,80 @@ ${glslCode.join('\n')}
 
     this.textures.set(instName, textureInfo);
     return textureInfo;
+  }
+
+  // ===== Cache Storage for Feedback Loops =====
+
+  initCacheStorage(instName, cacheSize, sourceExpr, triggerExpr) {
+    if (this.caches.has(instName)) {
+      return this.caches.get(instName);
+    }
+
+    if (!this.gl) {
+      this.error('Cannot initialize cache - WebGL context is null');
+      return null;
+    }
+
+    if (!this.isWebGL2) {
+      this.error(`Cannot initialize cache "${instName}" - cache() requires WebGL2 (TEXTURE_2D_ARRAY support)`);
+      this.error('Your browser or hardware may not support WebGL2');
+      return null;
+    }
+
+    // Normalize sourceExpr to array for multi-channel support
+    const sourceExprs = Array.isArray(sourceExpr) ? sourceExpr : [sourceExpr];
+
+    const gl = this.gl;
+    const width = this.canvas.width || this.env.resW;
+    const height = this.canvas.height || this.env.resH;
+
+    // Create 2D texture array for cache storage
+    const texture = gl.createTexture();
+    const textureUnit = this.textureCounter++;
+
+    gl.activeTexture(gl.TEXTURE0 + textureUnit);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
+
+    // Allocate storage for all cache layers
+    gl.texImage3D(
+      gl.TEXTURE_2D_ARRAY,
+      0,                    // mip level
+      gl.RGBA,              // internal format
+      width,
+      height,
+      cacheSize,            // number of layers
+      0,                    // border
+      gl.RGBA,              // format
+      gl.UNSIGNED_BYTE,     // type
+      null                  // data (null = allocate but don't fill)
+    );
+
+    // Set texture parameters
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    // Create framebuffer for rendering to cache layers
+    const framebuffer = gl.createFramebuffer();
+    this.cacheFramebuffers.set(instName, framebuffer);
+
+    const cacheInfo = {
+      texture,
+      framebuffer,
+      unit: textureUnit,
+      uniformName: `u_cache_${instName}`,
+      writeptr: 0,
+      filled: 0,
+      size: cacheSize,
+      sourceExprs,  // Now an array of source expressions
+      triggerExpr,
+      width,
+      height
+    };
+
+    this.caches.set(instName, cacheInfo);
+    return cacheInfo;
   }
 
   // ===== Shader Utilities =====

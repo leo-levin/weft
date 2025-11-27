@@ -23,13 +23,13 @@ const grammar = ohm.grammar(`
     Definition = SpindleDef
     SpindleDef = kw<"spindle"> ident sym<"("> ListOf<ident, ","> sym<")"> sym<"::"> OutputSpec Block
 
-    Binding = InstanceBinding    // func()::inst<outputs> or name<outputs> = expr
+    Binding = InstanceBinding    // name[outputs] = expr
 
     LetBinding = kw<"let"> ident sym<"="> Expr
-    InstanceBinding = ident space* OutputSpec space* sym<"="> space* Expr  -- direct
-                    | ident sym<"@"> ident sym<"("> ListOf<Expr, ","> sym<")"> sym<"::"> ident OutputSpec -- strandRemap
-                    | ident sym<"("> ListOf<Expr, ","> sym<")"> sym<"::"> ident OutputSpec -- call
-                    | ident sym<"<"> digit+ sym<">"> sym<"("> ListOf<BundleOrExpr, ","> sym<")"> sym<"::"> ident OutputSpec -- multiCall
+    InstanceBinding = ident OutputSpec sym<"="> ident sym<"@"> ident sym<"("> ListOf<Expr, ","> sym<")"> -- strandRemap
+                    | ident OutputSpec sym<"="> ident sym<"("> ListOf<Expr, ","> sym<")"> -- call
+                    | ident OutputSpec sym<"="> ident sym<"<"> digit+ sym<">"> sym<"("> ListOf<BundleOrExpr, ","> sym<")"> -- multiCall
+                    | ident OutputSpec sym<"="> Expr  -- direct
 
     Assignment = ident AssignOp Expr
     AssignOp = sym<"="> | sym<"+="> | sym<"-="> | sym<"*="> | sym<"/=">
@@ -49,7 +49,7 @@ const grammar = ohm.grammar(`
     OutputAssignment = kw<"out"> ident sym<"="> Expr
     ForLoop = kw<"for"> ident kw<"in"> sym<"("> Expr kw<"to"> Expr sym<")"> Block
 
-    OutputSpec = sym<"<"> ListOf<ident, ","> sym<">">
+    OutputSpec = sym<"["> ListOf<ident, ","> sym<"]">
 
     BundleOrExpr = sym<"<"> ListOf<Expr, ","> sym<">">  -- bundle
                 | Expr                                 -- regular
@@ -245,7 +245,7 @@ const semantics = grammar.createSemantics()
     return assignment;
   },
 
-  InstanceBinding_direct(name, _sp1, outputs, _sp2, _eq, _sp3, expr) {
+  InstanceBinding_direct(name, outputs, _eq, expr) {
     const instName = name.toAST();
     const outputList = outputs.toAST();
     const exprAST = expr.toAST();
@@ -269,7 +269,19 @@ const semantics = grammar.createSemantics()
     });
   },
 
-  InstanceBinding_call(func, _lp, args, _rp, _dc, inst, outputs) {
+  InstanceBinding_strandRemap(inst, outputs, _eq, base, _at, strand, _lp, mappings, _rp) {
+    return new InstanceBinding(
+      inst.toAST(),
+      outputs.toAST(),
+      new StrandRemapExpr(
+        new VarExpr(base.toAST()),
+        strand.toAST(),
+        mappings.toAST()
+      )
+    );
+  },
+
+  InstanceBinding_call(inst, outputs, _eq, func, _lp, args, _rp) {
     return new InstanceBinding(
       inst.toAST(),
       outputs.toAST(),
@@ -277,7 +289,7 @@ const semantics = grammar.createSemantics()
     );
   },
 
-  InstanceBinding_multiCall(func, _lt, countNode, _gt, _lp, args, _rp, _dc, inst, outputs) {
+  InstanceBinding_multiCall(inst, outputs, _eq, func, _lt, countNode, _gt, _lp, args, _rp) {
     const count = parseInt(countNode.sourceString);
     const funcName = func.toAST();
     const instName = inst.toAST();
@@ -476,7 +488,7 @@ const semantics = grammar.createSemantics()
     };
   },
 
-  OutputSpec(_lt, items, _gt) {
+  OutputSpec(_lb, items, _rb) {
     return items.toAST();
   },
 

@@ -97,7 +97,7 @@
       // "callee"     → function calls (my_circle when called)
       // "outs"       → output names in <result> spec
       // "strands"    → strand names in <r,g,b> or @r
-      // "bundles"    → instance names (circs in ::circs)
+      // "bundles"    → instance names (colors in colors[r,g,b] = ...)
       // "tag"        → variable name after 'out' keyword
       // "variable"   → variable references
       // "variable-2" → local variable definitions (dx = ...)
@@ -106,8 +106,8 @@
       // "operator-3" → @
       // "math"       → sin, cos, sqrt, etc.
       // "count"      → <3> in multi-call syntax
-      // "outs-bracket"    → <> around ::<result>
-      // "strands-bracket" → <> around ::inst<r,g,b>
+      // "outs-bracket"    → [] around name[r,g,b] or ::[outputs]
+      // "strands-bracket" → <> around inst<r,g,b>
       // "tuple-bracket"   → <> around foo(<0.1,0.2,0.3>)
       // "number", "string", "comment" → literals and comments
       //
@@ -161,9 +161,9 @@
         return "operator-3";
       }
 
-      // Instance binding operator (::)
+      // Instance binding operator (::) - only used in spindle definitions now
       if (ch === ":" && stream.match("::")) {
-        state.expectingInstanceName = true;
+        state.expectingOutputSpec = true;  // After :: in spindle def, expect [outputs]
         return "operator";
       }
 
@@ -202,19 +202,13 @@
           return "strands-bracket";
         }
 
-        // Check if we're starting a strand map (after :: and instance name)
+        // Check if we're starting a strand map (after bundles for @ access)
         if (state.lastToken === "bundles") {
           state.insideStrandMap = true;
           return "strands-bracket";
         }
-        // Check if we're starting an output spec (directly after ::)
-        else if (state.expectingInstanceName) {
-          state.insideOutputSpec = true;
-          state.expectingInstanceName = false; // Clear the flag
-          return "outs-bracket";
-        }
         // Check if we're inside function arguments (tuple literal)
-        else if (state.insideFunctionArgs) {
+        if (state.insideFunctionArgs) {
           state.insideTupleLiteral = true;
           return "tuple-bracket";
         }
@@ -244,11 +238,6 @@
           state.insideBuiltinAccess = false;
           return "strands-bracket";
         }
-        // Exit output spec
-        if (state.insideOutputSpec) {
-          state.insideOutputSpec = false;
-          return "outs-bracket";
-        }
         // Exit strand map
         if (state.insideStrandMap) {
           state.insideStrandMap = false;
@@ -276,7 +265,31 @@
         return "operator";
       }
 
-      if ("()[]{}".indexOf(ch) !== -1) {
+      // Handle [ for output specs: name[outputs] = ... or spindle foo():: [outputs]
+      if (ch === "[") {
+        stream.next();
+        // Check if we're starting an output spec
+        if (state.expectingOutputSpec ||
+            state.lastToken === "bundles" || state.lastToken === "variable" ||
+            state.lastToken === "variable-2" || state.lastToken === "spin-name") {
+          state.insideOutputSpec = true;
+          state.expectingOutputSpec = false;
+          return "outs-bracket";
+        }
+        return "bracket";
+      }
+
+      if (ch === "]") {
+        stream.next();
+        // Exit output spec
+        if (state.insideOutputSpec) {
+          state.insideOutputSpec = false;
+          return "outs-bracket";
+        }
+        return "bracket";
+      }
+
+      if ("(){}".indexOf(ch) !== -1) {
         stream.next();
         // Track entering/exiting spindle parameter list
         if (ch === "(") {
@@ -288,7 +301,7 @@
           }
         } else if (ch === ")") {
           // Don't exit param mode here - wait for the body to start
-          // This allows :: <output> to be processed correctly
+          // This allows :: [output] to be processed correctly
           if (state.insideFunctionArgs) {
             state.insideFunctionArgs = false;
           }
@@ -361,13 +374,6 @@
           return "spin-name";
         }
 
-        // Check if this is an instance name (after ::)
-        if (state.expectingInstanceName) {
-          state.expectingInstanceName = false;
-          state.bundleNames[word] = true; // Track bundle name
-          return "bundles";
-        }
-
         // Check if this identifier is a tracked parameter name
         if (state.paramNames[word]) {
           return "params";
@@ -410,6 +416,13 @@
         if (peekChar === "(") {
           stream.pos = savedPos; // Restore position
           return "callee"; // Function/spindle call
+        }
+
+        // If followed by [, it's an instance binding: name[outputs] = expr
+        if (peekChar === "[") {
+          stream.pos = savedPos; // Restore position
+          state.bundleNames[word] = true; // Track as bundle name
+          return "bundles";
         }
 
         // If followed by <, need to check if it's multi-call <3> or bundle strand map <r>
@@ -492,12 +505,12 @@
           tokenize: tokenBase,
           lastToken: null,          // Track the last token type
           lastIdentifier: null,     // Track the last identifier text
-          insideOutputSpec: false,  // Are we inside < > for output spec?
+          insideOutputSpec: false,  // Are we inside [ ] for output spec?
           insideStrandMap: false,   // Are we inside < > for strand remapping?
           insideTupleLiteral: false, // Are we inside < > for tuple literal?
           insideBuiltinAccess: false, // Are we inside < > for builtin access (me<width>)?
           insideFunctionArgs: false, // Are we inside function call arguments?
-          expectingInstanceName: false, // Expecting instance name after ::
+          expectingOutputSpec: false, // Expecting [outputs] after :: in spindle def
           afterOutKeyword: false,   // Track if we just saw 'out' keyword
           insideSpindleParams: false, // Track if we're inside spindle parameter list
           afterSpindleKeyword: false, // Track if we just saw 'spindle' keyword

@@ -115,7 +115,7 @@ export class RenderGraph {
   determineType(stmt) {
     if (stmt.expr.type === "Call") {
       const callName = stmt.expr.name;
-      if (callName === "load" || callName === "camera") return "builtin";
+      if (callName === "load" || callName === "camera" || callName === "cache") return "builtin";
       if (this.env.spindles.has(callName)) return "spindle";
       return "call";
     }

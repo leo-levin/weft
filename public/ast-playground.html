@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WEFT AST Playground</title>
+
+  <!-- CodeMirror -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/theme/dracula.min.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+
+  <!-- Ohm.js for parsing -->
+  <script src="https://unpkg.com/ohm-js@17/dist/ohm.min.js"></script>
+
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    :root {
+      --bg-dark: #1e1e2e;
+      --bg-panel: #282a36;
+      --bg-header: #21222c;
+      --border-color: #44475a;
+      --text-primary: #f8f8f2;
+      --text-secondary: #6272a4;
+      --accent-purple: #bd93f9;
+      --accent-green: #50fa7b;
+      --accent-cyan: #8be9fd;
+      --accent-orange: #ffb86c;
+      --accent-pink: #ff79c6;
+      --accent-yellow: #f1fa8c;
+      --accent-red: #ff5555;
+    }
+
+    html, body {
+      height: 100%;
+      background: var(--bg-dark);
+      color: var(--text-primary);
+      font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
+      font-size: 13px;
+    }
+
+    #app {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+    }
+
+    header {
+      background: var(--bg-header);
+      padding: 12px 20px;
+      border-bottom: 1px solid var(--border-color);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    header h1 {
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--accent-purple);
+    }
+
+    header .status {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    header .status.error {
+      color: var(--accent-red);
+    }
+
+    header .status.success {
+      color: var(--accent-green);
+    }
+
+    #main {
+      display: flex;
+      flex: 1;
+      overflow: hidden;
+    }
+
+    .column {
+      display: flex;
+      flex-direction: column;
+      border-right: 1px solid var(--border-color);
+      overflow: hidden;
+    }
+
+    .column:last-child {
+      border-right: none;
+    }
+
+    .column-header {
+      background: var(--bg-header);
+      padding: 10px 16px;
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: var(--text-secondary);
+      border-bottom: 1px solid var(--border-color);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .column-header .icon {
+      font-size: 14px;
+    }
+
+    .column-content {
+      flex: 1;
+      overflow: auto;
+      background: var(--bg-panel);
+    }
+
+    #col-code { flex: 1; min-width: 300px; }
+    #col-ast { flex: 1; min-width: 300px; }
+    #col-ir { flex: 1; min-width: 300px; }
+
+    /* CodeMirror customization */
+    .CodeMirror {
+      height: 100%;
+      font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
+      font-size: 13px;
+      line-height: 1.5;
+      background: var(--bg-panel);
+    }
+
+    /* AST viewer styles */
+    #ast-viewer {
+      padding: 16px;
+      font-size: 12px;
+      line-height: 1.6;
+    }
+
+    #ast-viewer pre {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* JSON syntax highlighting */
+    .json-key { color: var(--accent-cyan); }
+    .json-string { color: var(--accent-yellow); }
+    .json-number { color: var(--accent-purple); }
+    .json-boolean { color: var(--accent-orange); }
+    .json-null { color: var(--text-secondary); }
+    .json-bracket { color: var(--text-secondary); }
+    .json-type { color: var(--accent-pink); font-weight: bold; }
+
+    /* IR placeholder */
+    #ir-viewer {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100%;
+      text-align: center;
+    }
+
+    #ir-viewer .placeholder-icon {
+      font-size: 48px;
+      margin-bottom: 16px;
+      opacity: 0.3;
+    }
+
+    #ir-viewer .placeholder-text {
+      color: var(--text-secondary);
+      font-size: 14px;
+    }
+
+    #ir-viewer .placeholder-hint {
+      color: var(--text-secondary);
+      font-size: 12px;
+      margin-top: 8px;
+      opacity: 0.6;
+    }
+
+    /* Error display */
+    .error-message {
+      color: var(--accent-red);
+      padding: 16px;
+      background: rgba(255, 85, 85, 0.1);
+      border-radius: 4px;
+      margin: 16px;
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    /* Resize handles */
+    .resize-handle {
+      width: 4px;
+      background: var(--border-color);
+      cursor: col-resize;
+      transition: background 0.2s;
+    }
+
+    .resize-handle:hover {
+      background: var(--accent-purple);
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <header>
+      <h1>WEFT AST Playground</h1>
+      <span id="status" class="status">Ready</span>
+    </header>
+
+    <div id="main">
+      <!-- Left Column: Code Editor -->
+      <div id="col-code" class="column">
+        <div class="column-header">
+          <span class="icon">📝</span>
+          <span>WEFT Code</span>
+        </div>
+        <div class="column-content">
+          <textarea id="code-input"></textarea>
+        </div>
+      </div>
+
+      <!-- Middle Column: AST -->
+      <div id="col-ast" class="column">
+        <div class="column-header">
+          <span class="icon">🌳</span>
+          <span>Abstract Syntax Tree</span>
+        </div>
+        <div class="column-content" id="ast-viewer">
+          <pre id="ast-output"></pre>
+        </div>
+      </div>
+
+      <!-- Right Column: IR (Placeholder) -->
+      <div id="col-ir" class="column">
+        <div class="column-header">
+          <span class="icon">⚡</span>
+          <span>Intermediate Representation</span>
+        </div>
+        <div class="column-content">
+          <div id="ir-viewer">
+            <div class="placeholder-icon">🚧</div>
+            <div class="placeholder-text">IR View Coming Soon</div>
+            <div class="placeholder-hint">This will show the intermediate representation<br>used for code generation</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- WEFT CodeMirror mode -->
+  <script src="mode-weft.js"></script>
+
+  <script type="module">
+    import { parse } from '../src/lang/parser-new.js';
+
+    // Initialize CodeMirror
+    const textarea = document.getElementById('code-input');
+    const editor = CodeMirror.fromTextArea(textarea, {
+      mode: 'weft',
+      theme: 'dracula',
+      lineNumbers: true,
+      tabSize: 2,
+      indentWithTabs: false,
+      lineWrapping: true,
+      autofocus: true
+    });
+
+    const astOutput = document.getElementById('ast-output');
+    const statusEl = document.getElementById('status');
+
+    // Sample WEFT code
+    const sampleCode = `// Simple gradient example
+spindle gradient(x, y):: [r, g, b] {
+  out r = x
+  out g = y
+  out b = 0.5
+}
+
+colors[r, g, b] = gradient(me@u, me@v)
+
+display(colors@r, colors@g, colors@b)
+`;
+
+    editor.setValue(sampleCode);
+
+    // Syntax highlight JSON
+    function highlightJSON(obj, indent = 0) {
+      const spaces = '  '.repeat(indent);
+
+      if (obj === null) {
+        return `<span class="json-null">null</span>`;
+      }
+
+      if (typeof obj === 'boolean') {
+        return `<span class="json-boolean">${obj}</span>`;
+      }
+
+      if (typeof obj === 'number') {
+        return `<span class="json-number">${obj}</span>`;
+      }
+
+      if (typeof obj === 'string') {
+        return `<span class="json-string">"${escapeHtml(obj)}"</span>`;
+      }
+
+      if (Array.isArray(obj)) {
+        if (obj.length === 0) {
+          return `<span class="json-bracket">[]</span>`;
+        }
+        const items = obj.map(item =>
+          `${spaces}  ${highlightJSON(item, indent + 1)}`
+        ).join(',\n');
+        return `<span class="json-bracket">[</span>\n${items}\n${spaces}<span class="json-bracket">]</span>`;
+      }
+
+      if (typeof obj === 'object') {
+        const keys = Object.keys(obj);
+        if (keys.length === 0) {
+          return `<span class="json-bracket">{}</span>`;
+        }
+
+        // Special handling for 'type' key - highlight it differently
+        const items = keys.map(key => {
+          const value = obj[key];
+          const keySpan = key === 'type'
+            ? `<span class="json-type">"${key}"</span>`
+            : `<span class="json-key">"${key}"</span>`;
+          return `${spaces}  ${keySpan}: ${highlightJSON(value, indent + 1)}`;
+        }).join(',\n');
+
+        return `<span class="json-bracket">{</span>\n${items}\n${spaces}<span class="json-bracket">}</span>`;
+      }
+
+      return String(obj);
+    }
+
+    function escapeHtml(text) {
+      return text
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    // Parse and update AST
+    function updateAST() {
+      const code = editor.getValue();
+
+      try {
+        const ast = parse(code);
+        astOutput.innerHTML = highlightJSON(ast);
+        statusEl.textContent = `✓ Parsed successfully (${ast.statements.length} statements)`;
+        statusEl.className = 'status success';
+      } catch (e) {
+        astOutput.innerHTML = `<div class="error-message">${escapeHtml(e.message)}</div>`;
+        statusEl.textContent = '✗ Parse error';
+        statusEl.className = 'status error';
+      }
+    }
+
+    // Update on change with debounce
+    let debounceTimer;
+    editor.on('change', () => {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(updateAST, 150);
+    });
+
+    // Initial parse
+    updateAST();
+  </script>
+</body>
+</html>
