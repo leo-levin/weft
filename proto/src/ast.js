@@ -121,6 +121,17 @@ export class SpindleCall {
   }
 }
 
+export class CallExtract {
+  constructor(call, index) {
+    this.call = call;    // SpindleCall
+    this.index = index;  // number — which return value to extract
+  }
+
+  deconstruct() {
+    return [this.call, this.index];
+  }
+}
+
 export class RemapExpr {
   constructor(base, remappings) {
     this.base = base;

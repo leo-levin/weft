@@ -4,9 +4,15 @@ WEFT {
 
   Statement = BundleDecl | SpindleDef
 
-  BundleDecl = ident "[" identList "]" "=" Expr
+  BundleDecl
+    = ident "@" ident "=" Expr       -- shorthand
+    | ident "[" OutputList "]" "=" Expr  -- full
 
-  identList = ident ("," ident)*
+  OutputList = outputItem ("," outputItem)*
+
+  outputItem = ident | integer
+
+  IdentList = ident ("," ident)*
 
   Expr
     = ChainExpr
@@ -40,17 +46,18 @@ WEFT {
   PrimaryExpr
     = "(" Expr ")"           -- paren
     | BundleLit              -- bundleLit
-    | SpindleCall            -- call
     | RemapExpr              -- remap
     | StrandAccess           -- strandAccess
+    | SpindleCall            -- call
     | Number                 -- number
     | ident                  -- ident
 
   StrandAccess
-    = ident "@" ident        -- name
-    | ident "@" number       -- index
-    | ident "@" "(" Expr ")" -- expr
-    | "@" number             -- bareIndex
+    = SpindleCall "@" integer  -- callIndex
+    | ident "@" ident          -- name
+    | ident "@" integer        -- index
+    | ident "@" "(" Expr ")"   -- expr
+    | "@" integer              -- bareIndex
 
   RemapExpr
     = StrandAccess "~" "(" RemapArgList ")"
@@ -59,7 +66,7 @@ WEFT {
     = RemapArg ("," RemapArg)*
 
   RemapArg
-    = ident ":" Expr
+    = StrandAccess ":" Expr
 
   BundleLit
     = "[" ExprList "]"
@@ -81,16 +88,18 @@ WEFT {
     | Expr           -- expr
 
   SpindleDef
-    = "spindle" ident "(" identList? ")" "{" Body "}"
+    = "spindle" ident "(" IdentList? ")" "{" Body "}"
 
   Body
     = BodyStmt*
 
   BodyStmt
-    = BundleDecl                     -- bundleDecl
-    | "return" "@" number "=" Expr   -- returnAssign
+    = "return" "@" integer "=" Expr  -- returnAssign
+    | BundleDecl                     -- bundleDecl
 
   Number = digit+ ("." digit+)?
+
+  integer = digit+
 
   ident = letter (alnum | "_")*
 

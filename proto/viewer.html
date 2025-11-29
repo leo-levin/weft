@@ -10,7 +10,7 @@
       padding: 20px;
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: 1fr 1fr 1fr;
       gap: 20px;
       height: 100vh;
       box-sizing: border-box;
@@ -37,7 +37,7 @@
       font-size: 14px;
     }
 
-    #ast-output {
+    #ast-output, #ir-output {
       flex: 1;
       border: 1px solid #ddd;
       padding: 15px;
@@ -55,12 +55,12 @@
     .ast-number { color: #b5cea8; }
     .ast-punct { color: #606060; }
     .ast-key { color: #707070; }
-    .ast-toggle { color: #606060; cursor: pointer; user-select: none; }
+    .ast-toggle { color: #4ec9b0; cursor: pointer; user-select: none; }
     .ast-children { }
     .ast-children.collapsed { display: none; }
-    .ast-collapsed-hint { color: #606060; font-style: italic; }
+    .ast-collapsed-hint { color: #4ec9b0; font-style: italic; }
 
-    #ast-output.error {
+    #ast-output.error, #ir-output.error {
       color: #ff6b6b;
       background: #2d1f1f;
       padding: 15px;
@@ -76,107 +76,26 @@
   </div>
 
   <div class="panel">
-    <h2>AST Output</h2>
+    <h2>AST</h2>
     <div id="ast-output"></div>
+  </div>
+
+  <div class="panel">
+    <h2>IR</h2>
+    <div id="ir-output"></div>
   </div>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.2/codemirror.min.js"></script>
   <script src="https://unpkg.com/ohm-js@17/dist/ohm.min.js"></script>
   <script type="module">
     import * as AST from './src/ast.js';
+    import { lower } from './src/lower.js';
 
     // ========================================================================
     // Load Grammar and Create Parser
     // ========================================================================
 
-   const grammarText = `
-WEFT {
-  Program = Statement*
-
-  Statement = BundleDecl | SpindleDef
-
-  BundleDecl = ident "[" IdentList "]" "=" Expr
-
-  SpindleDef = "spindle" ident "(" IdentList? ")" "{" Body "}"
-
-  IdentList = ident ("," ident)*
-
-  Body = BodyStmt*
-
-  BodyStmt
-    = BundleDecl                        -- bundleDecl
-    | "return" "@" integer "=" Expr     -- returnAssign
-
-  Expr = ChainExpr
-
-  ChainExpr
-    = ComparisonExpr ("->" PatternBlock)+  -- chain
-    | ComparisonExpr                        -- base
-
-  ComparisonExpr = AddExpr (compareOp AddExpr)*
-
-  compareOp = ">=" | "<=" | "==" | "!=" | ">" | "<"
-
-  AddExpr = MultExpr (addOp MultExpr)*
-
-  addOp = "+" | "-"
-
-  MultExpr = ExpoExpr (multOp ExpoExpr)*
-
-  multOp = "*" | "/" | "%"
-
-  ExpoExpr = UnaryExpr ("^" UnaryExpr)*
-
-  UnaryExpr
-    = "-" UnaryExpr  -- negate
-    | PrimaryExpr    -- base
-
-  PrimaryExpr
-    = "(" Expr ")"           -- paren
-    | BundleLit              -- bundleLit
-    | SpindleCall            -- call
-    | RemapExpr              -- remap
-    | StrandAccess           -- strandAccess
-    | Number                 -- number
-    | ident                  -- ident
-
-  StrandAccess
-    = ident "@" ident        -- name
-    | ident "@" integer      -- index
-    | ident "@" "(" Expr ")" -- expr
-    | "@" integer            -- bareIndex
-
-  RemapExpr = StrandAccess "~" "(" RemapArgList ")"
-
-  RemapArgList = RemapArg ("," RemapArg)*
-
-  RemapArg = ident ":" Expr
-
-  BundleLit = "[" ExprList "]"
-
-  ExprList = Expr ("," Expr)*
-
-  SpindleCall = ident "(" ExprList? ")"
-
-  PatternBlock = "{" PatternOutputList "}"
-
-  PatternOutputList = PatternOutput ("," PatternOutput)*
-
-  PatternOutput
-    = "@@"           -- iterator
-    | Expr           -- expr
-
-  Number = digit+ ("." digit+)?
-
-  integer = digit+
-
-  ident = letter (alnum | "_")*
-
-  space += comment
-
-  comment = "//" (~"\\n" any)*
-}
-`;
+    const grammarText = await fetch('./grammar/weft.ohm').then(r => r.text());
     const grammar = ohm.grammar(grammarText);
 
     const semantics = grammar.createSemantics().addOperation('toAST', {
@@ -197,7 +116,15 @@ WEFT {
         return stmts.toAST();
       },
 
-      BundleDecl(name, _lb, outputs, _rb, _eq, expr) {
+      BundleDecl_shorthand(name, _at, strand, _eq, expr) {
+        return new AST.BundleDecl(
+          name.sourceString,
+          [strand.sourceString],  // Single-element output list
+          expr.toAST()
+        );
+      },
+
+      BundleDecl_full(name, _lb, outputs, _rb, _eq, expr) {
         return new AST.BundleDecl(
           name.sourceString,
           outputs.toAST(),
@@ -215,6 +142,16 @@ WEFT {
 
       IdentList(first, _commas, rest) {
         return [first.sourceString, ...rest.children.map(c => c.sourceString)];
+      },
+
+      OutputList(first, _commas, rest) {
+        return [first.toAST(), ...rest.children.map(c => c.toAST())];
+      },
+
+      outputItem(item) {
+        // ident returns string, number returns parsed int
+        const src = item.sourceString;
+        return /^\d+$/.test(src) ? parseInt(src) : src;
       },
 
       BodyStmt_bundleDecl(decl) {
@@ -335,6 +272,10 @@ WEFT {
         return id.toAST();
       },
 
+      StrandAccess_callIndex(call, _at, index) {
+        return new AST.CallExtract(call.toAST(), parseInt(index.sourceString));
+      },
+
       StrandAccess_name(bundle, _at, name) {
         return new AST.StrandAccess(bundle.sourceString, name.sourceString);
       },
@@ -360,7 +301,7 @@ WEFT {
       },
 
       RemapArg(domain, _colon, expr) {
-        return new AST.RemapArg(domain.sourceString, expr.toAST());
+        return new AST.RemapArg(domain.toAST(), expr.toAST());
       },
 
       BundleLit(_lb, exprs, _rb) {
@@ -418,9 +359,11 @@ WEFT {
     // ========================================================================
 
     let nodeId = 0;
+    let nodePrefix = 'ast';
 
-    // Field names for each AST node type
+    // Field names for each AST/IR node type
     const fieldNames = {
+      // AST nodes
       Program: ['statements'],
       BundleDecl: ['name', 'outputs', 'expr'],
       SpindleDef: ['name', 'params', 'body'],
@@ -432,11 +375,26 @@ WEFT {
       BinaryOp: ['left', 'op', 'right'],
       UnaryOp: ['op', 'operand'],
       SpindleCall: ['name', 'args'],
+      CallExtract: ['call', 'index'],
       RemapExpr: ['base', 'remappings'],
       ChainExpr: ['base', 'patterns'],
       RemapArg: ['domain', 'expr'],
       PatternBlock: ['outputs'],
       PatternOutput: ['type', 'value'],
+      // IR nodes
+      IRProgram: ['bundles', 'spindles', 'order'],
+      IRBundle: ['name', 'strands'],
+      IRStrand: ['name', 'index', 'expr'],
+      IRSpindle: ['name', 'params', 'locals', 'returns'],
+      IRNum: ['value'],
+      IRParam: ['name'],
+      IRStrandRef: ['bundle', 'accessor'],
+      IRBinaryOp: ['op', 'left', 'right'],
+      IRUnaryOp: ['op', 'operand'],
+      IRCall: ['spindle', 'args'],
+      IRBuiltin: ['name', 'args'],
+      IRRemap: ['base', 'substitutions'],
+      IRExtract: ['call', 'index'],
     };
 
     function prettyPrintAST(node, indent = 0, label = null) {
@@ -449,22 +407,28 @@ WEFT {
       if (typeof node === 'string') return `${ind}${labelStr}${S('ast-string', `"${node}"`)}`;
       if (typeof node === 'number') return `${ind}${labelStr}${S('ast-number', node)}`;
 
-      // Plain object inline
+      // Plain object (e.g. substitutions map, order entries)
       if (node.constructor === Object) {
-        const inner = Object.entries(node)
-          .map(([k, v]) => {
-            const val = typeof v === 'string' ? S('ast-string', `"${v}"`)
-                      : typeof v === 'number' ? S('ast-number', v)
-                      : String(v);
-            return `${S('ast-key', k)}${S('ast-punct', ':')}${val}`;
-          })
-          .join(' ');
-        return `${ind}${labelStr}${inner}`;
+        const entries = Object.entries(node);
+        if (entries.length === 0) return `${ind}${labelStr}${S('ast-punct', '{}')}`;
+        const inner = entries
+          .map(([k, v]) => prettyPrintAST(v, indent + 1, k))
+          .join('\n');
+        return `${ind}${labelStr}\n${inner}`;
       }
 
       // Arrays
       if (Array.isArray(node)) {
         if (node.length === 0) return `${ind}${labelStr}${S('ast-punct', '—')}`;
+        // Inline if all primitives
+        const allPrimitive = node.every(n => typeof n === 'string' || typeof n === 'number' || n === null);
+        if (allPrimitive) {
+          const items = node.map(n =>
+            typeof n === 'string' ? S('ast-string', `"${n}"`) :
+            S('ast-number', n)
+          ).join(S('ast-punct', ', '));
+          return `${ind}${labelStr}${items}`;
+        }
         const items = node.map(n => prettyPrintAST(n, indent + 1)).join('\n');
         return `${ind}${labelStr}\n${items}`;
       }
@@ -488,20 +452,43 @@ WEFT {
           return `${ind}${labelStr}${S('ast-node', name)} ${val}`;
         }
 
+        // Special case: IRExtract shows index first, then call
+        if (name === 'IRExtract') {
+          const [call, idx] = parts;
+          const inner = [
+            prettyPrintAST(idx, indent + 1, 'index'),
+            prettyPrintAST(call, indent + 1, 'call')
+          ].join('\n');
+          const fullId = `${nodePrefix}-${id}`;
+          const toggle = `<span class="ast-toggle" data-id="${fullId}">▼</span>`;
+          const nodeName = `<span class="ast-node" data-id="${fullId}">${name}</span>`;
+          const children = `<span class="ast-children" id="node-${fullId}">\n${inner}</span>`;
+          return `${ind}${labelStr}${toggle}${nodeName}${children}`;
+        }
+
         // Multi-part - collapsible with field labels
         const inner = parts.map((p, i) => prettyPrintAST(p, indent + 1, fields[i])).join('\n');
-        const toggle = `<span class="ast-toggle" data-id="${id}">▼</span>`;
-        const nodeName = `<span class="ast-node" data-id="${id}">${name}</span>`;
-        const children = `<span class="ast-children" id="node-${id}">\n${inner}</span>`;
+        const fullId = `${nodePrefix}-${id}`;
+        const toggle = `<span class="ast-toggle" data-id="${fullId}">▼</span>`;
+
+        // Show preview of "name" field if present (helps identify collapsed nodes)
+        let preview = '';
+        const nameIdx = fields.indexOf('name');
+        if (nameIdx >= 0 && typeof parts[nameIdx] === 'string') {
+          preview = ` ${S('ast-string', `"${parts[nameIdx]}"`)}`;
+        }
+
+        const nodeName = `<span class="ast-node" data-id="${fullId}">${name}</span>${preview}`;
+        const children = `<span class="ast-children" id="node-${fullId}">\n${inner}</span>`;
         return `${ind}${labelStr}${toggle}${nodeName}${children}`;
       }
 
       return `${ind}${labelStr}${node}`;
     }
 
-    function toggleNode(id) {
-      const children = document.getElementById('node-' + id);
-      const toggles = document.querySelectorAll(`.ast-toggle[data-id="${id}"]`);
+    function toggleNode(fullId) {
+      const children = document.getElementById('node-' + fullId);
+      const toggles = document.querySelectorAll(`.ast-toggle[data-id="${fullId}"]`);
       if (children) {
         children.classList.toggle('collapsed');
         const isCollapsed = children.classList.contains('collapsed');
@@ -520,24 +507,46 @@ WEFT {
       tabSize: 2,
     });
 
-    const output = document.getElementById('ast-output');
+    const astOutput = document.getElementById('ast-output');
+    const irOutput = document.getElementById('ir-output');
 
     function updateAST() {
       const code = editor.getValue();
 
       try {
-        nodeId = 0; // Reset ID counter
+        nodeId = 0;
+        nodePrefix = 'ast';
         const ast = parse(code);
-        output.className = '';
-        output.innerHTML = '<pre>' + prettyPrintAST(ast) + '</pre>';
+        astOutput.className = '';
+        astOutput.innerHTML = '<pre>' + prettyPrintAST(ast) + '</pre>';
 
         // Add click handlers for toggles and node names
-        output.querySelectorAll('.ast-toggle, .ast-node[data-id]').forEach(el => {
+        astOutput.querySelectorAll('.ast-toggle, .ast-node[data-id]').forEach(el => {
           el.onclick = () => toggleNode(el.dataset.id);
         });
+
+        // Lower AST to IR
+        try {
+          nodeId = 0;
+          nodePrefix = 'ir';
+          const ir = lower(ast);
+          irOutput.className = '';
+          irOutput.innerHTML = '<pre>' + prettyPrintAST(ir) + '</pre>';
+
+          // Add click handlers for IR toggles
+          irOutput.querySelectorAll('.ast-toggle, .ast-node[data-id]').forEach(el => {
+            el.onclick = () => toggleNode(el.dataset.id);
+          });
+        } catch (irError) {
+          irOutput.className = 'error';
+          irOutput.textContent = irError.message;
+        }
+
       } catch (e) {
-        output.className = 'error';
-        output.textContent = e.message;
+        astOutput.className = 'error';
+        astOutput.textContent = e.message;
+        irOutput.className = 'error';
+        irOutput.textContent = '(AST error)';
       }
     }
 
